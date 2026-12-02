@@ -1,6 +1,6 @@
 Antigravity Switch is a lightweight Paseo plugin for manually switching local Antigravity (`agy`) accounts and viewing the active account's 5-hour and weekly quota in the sidebar status bar.
 
-The plugin mounts a single compact quota bar in Paseo's sidebar footer styled to match the built-in usage summary. Clicking the bar opens a popover to inspect reset countdowns, refresh quota on demand, save the current login, add another Google account, or switch manually between saved account snapshots. It also registers a Paseo usage source so the active account appears in the built-in Usage modal without duplicating the bottom summary row.
+The plugin mounts a single compact quota bar in Paseo's sidebar footer styled to match the built-in usage summary. Clicking the bar opens a popover to inspect reset countdowns, refresh quota on demand, save the current login, add another Google account, or switch manually between saved account snapshots. When either the 5-hour or weekly quota reaches 0% and multiple accounts are saved, the footer bar switches in place to a one-click button to manually switch to the next saved account and refresh its quota. It also registers a Paseo usage source so the active account appears in the built-in Usage modal without duplicating the bottom summary row.
 
 ## Setup
 

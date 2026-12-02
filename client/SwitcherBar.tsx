@@ -61,6 +61,21 @@ function pickPrimaryBuckets(state: SwitcherState | undefined): {
   return { fiveHour, weekly };
 }
 
+function isBucketExhausted(bucket: QuotaBucket | null): boolean {
+  if (!bucket || bucket.disabled || bucket.remainingFraction === null) return false;
+  return Math.round(Math.max(0, Math.min(1, bucket.remainingFraction)) * 100) <= 0;
+}
+
+/** 已保存 ≥2 个账户时，按列表顺序循环选出当前账户的下一个顺位账户 */
+function pickNextAccount(state: SwitcherState | undefined) {
+  const accounts = state?.accounts ?? [];
+  if (accounts.length < 2) return null;
+  const currentIdx = state?.activeAccountId
+    ? accounts.findIndex((item) => item.id === state.activeAccountId)
+    : -1;
+  return accounts[(currentIdx + 1) % accounts.length] ?? null;
+}
+
 function formatPercent(fraction: number | null | undefined): string {
   if (fraction === null || fraction === undefined) return "—";
   return `${Math.round(Math.max(0, Math.min(1, fraction)) * 100)}%`;
@@ -682,16 +697,38 @@ function SwitcherPopover({
   );
 }
 
-/** 侧边栏底部单行状态条：1:1 对齐原生状态条风格，点击即弹出切号与余额浮层 */
+/** 侧边栏底部单行状态条：正常显示原生风格进度条；5h/周额度归零且有多个已保存账户时原地变为顺切按钮 */
 export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemProps) {
   const { colors } = theme;
   const toast = useToast();
   const queryClient = useQueryClient();
+  const switchAccount = useRpc(switchAccountRpc);
   const { data } = useSwitcherState();
   const [addModalOpen, setAddModalOpen] = useState(false);
 
+  const quickSwitchMutation = useMutation({
+    mutationFn: (target: { id: string; alias: string }) => switchAccount({ accountId: target.id }),
+    onSuccess: (next, target) => {
+      queryClient.setQueryData(STATE_QUERY_KEY, next);
+      toast.show(`已切换到 ${target.alias}，请新开会话生效`, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "切换账号失败");
+    },
+  });
+
   const { fiveHour, weekly } = pickPrimaryBuckets(data);
   const isUnhealthy = data?.usage?.status === "signed-out" || data?.usage?.status === "error";
+  const fiveHourExhausted = data?.usage?.status === "signed-in" && isBucketExhausted(fiveHour);
+  const weeklyExhausted = data?.usage?.status === "signed-in" && isBucketExhausted(weekly);
+  const exhausted = fiveHourExhausted || weeklyExhausted;
+  const nextAccount = exhausted ? pickNextAccount(data) : null;
+  const exhaustedReason =
+    fiveHourExhausted && weeklyExhausted
+      ? "额度用完"
+      : fiveHourExhausted
+        ? "5h 用完"
+        : "周额用完";
 
   const openAddAccount = useCallback(() => {
     setAddModalOpen(true);
@@ -707,43 +744,125 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
 
   return (
     <>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Antigravity 余额 5h ${formatPercent(fiveHour?.remainingFraction)} 周 ${formatPercent(weekly?.remainingFraction)}，点击切换账号`}
-        onPress={() => openPopover(PopoverContent)}
-        style={(state) => ({
-          width: "100%",
-          minHeight: 28,
-          flexDirection: "row",
-          alignItems: "center",
-          overflow: "hidden",
-          paddingVertical: 4,
-          paddingHorizontal: 8,
-          borderRadius: 8,
-          backgroundColor:
-            (state as { hovered?: boolean }).hovered || state.pressed
-              ? colors.surface2
-              : "transparent",
-        })}
-      >
+      {quickSwitchMutation.isPending ? (
         <View
           style={{
-            flex: 1,
-            minWidth: 0,
+            width: "100%",
+            minHeight: 28,
+            paddingVertical: 4,
+            paddingHorizontal: 8,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface2,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+          }}
+        >
+          <ActivityIndicator size="small" color={colors.accent} />
+          <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: colors.foreground }}>
+            正在切换到 {quickSwitchMutation.variables?.alias ?? "下一账户"} 并刷新...
+          </Text>
+        </View>
+      ) : nextAccount ? (
+        <View
+          style={{
+            width: "100%",
+            minHeight: 28,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${exhaustedReason}，点击切换到 ${nextAccount.alias}`}
+            onPress={() => quickSwitchMutation.mutate({ id: nextAccount.id, alias: nextAccount.alias })}
+            style={(state) => ({
+              flex: 1,
+              minWidth: 0,
+              minHeight: 28,
+              paddingVertical: 4,
+              paddingHorizontal: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: withAlpha(colors.statusDanger, 0.3),
+              backgroundColor:
+                (state as { hovered?: boolean }).hovered || state.pressed
+                  ? withAlpha(colors.statusDanger, 0.14)
+                  : withAlpha(colors.statusDanger, 0.08),
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+            })}
+          >
+            <Icon icon={BRAND_ICON} size={14} color={colors.statusDanger} />
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, color: colors.foreground }}>
+              <Text style={{ fontWeight: "600", color: colors.statusDanger }}>{exhaustedReason}</Text>
+              <Text style={{ color: colors.foregroundMuted }}> · 切换到 </Text>
+              <Text style={{ fontWeight: "600", color: colors.foreground }}>{nextAccount.alias}</Text>
+            </Text>
+            <Icon name="ArrowRight" size={13} color={colors.statusDanger} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="打开 Antigravity 账户与余额浮层"
+            onPress={() => openPopover(PopoverContent)}
+            style={(state) => ({
+              width: 26,
+              height: 28,
+              borderRadius: 7,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor:
+                (state as { hovered?: boolean }).hovered || state.pressed
+                  ? colors.surface2
+                  : "transparent",
+            })}
+          >
+            <Icon name="MoreHorizontal" size={14} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      ) : (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Antigravity 余额 5h ${formatPercent(fiveHour?.remainingFraction)} 周 ${formatPercent(weekly?.remainingFraction)}，点击切换账号`}
+          onPress={() => openPopover(PopoverContent)}
+          style={(state) => ({
+            width: "100%",
+            minHeight: 28,
             flexDirection: "row",
             alignItems: "center",
             overflow: "hidden",
-          }}
+            paddingVertical: 4,
+            paddingHorizontal: 8,
+            borderRadius: 8,
+            backgroundColor:
+              (state as { hovered?: boolean }).hovered || state.pressed
+                ? colors.surface2
+                : "transparent",
+          })}
         >
-          {isUnhealthy ? (
-            <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
-          ) : (
-            <Icon icon={BRAND_ICON} size={14} color={colors.foregroundMuted} />
-          )}
-          <InlineWindowItems colors={colors} bucket={fiveHour} unit="5h" isFirst />
-          <InlineWindowItems colors={colors} bucket={weekly} unit="wk" isFirst={false} />
-        </View>
-      </Pressable>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              flexDirection: "row",
+              alignItems: "center",
+              overflow: "hidden",
+            }}
+          >
+            {isUnhealthy ? (
+              <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
+            ) : (
+              <Icon icon={BRAND_ICON} size={14} color={colors.foregroundMuted} />
+            )}
+            <InlineWindowItems colors={colors} bucket={fiveHour} unit="5h" isFirst />
+            <InlineWindowItems colors={colors} bucket={weekly} unit="wk" isFirst={false} />
+          </View>
+        </Pressable>
+      )}
 
       <AddAccountModal
         open={addModalOpen}
