@@ -1,0 +1,18 @@
+{
+  "id": "paseo-agy-switch",
+  "name": "Antigravity Switch",
+  "icon": "assets/icon.png",
+  "description": "Lightweight manual Antigravity (agy) account switcher and sidebar quota bar for Paseo.",
+  "media": [
+    "assets/screenshot.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.18.2"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "Antigravity 极简切号",
+      "description": "轻量级 Antigravity (agy) 手动账号切换器与侧边栏余额状态条。"
+    }
+  }
+}
