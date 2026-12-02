@@ -135,67 +135,69 @@ function withAlpha(color: string, alpha: number): string {
   return color;
 }
 
-/** 左下角紧凑胶囊进度条（对齐 Paseo 原生浅灰质感，并在行内均分剩余空间） */
-function InlineBarSegment({
+/** 左下角紧凑胶囊进度条与文字（1:1 复刻 Paseo 原生 sidebar-usage 布局参数） */
+function InlineWindowItems({
   colors,
   bucket,
   unit,
+  isFirst,
 }: {
   colors: Colors;
   bucket: QuotaBucket | null;
   unit: string;
+  isFirst: boolean;
 }) {
   const fraction = bucket?.disabled ? null : (bucket?.remainingFraction ?? null);
   const widthPct = fraction === null ? 0 : Math.max(0, Math.min(100, fraction * 100));
-  // 轨道 0.065 + 填充 0.085 叠加后像素级对齐 Paseo 原生状态条浅灰（zinc-200 / zinc-300）
+  // 轨道 0.065 + 填充 0.085 叠加后对齐 Paseo 原生 surface3 / surface4 浅灰质感
   const trackColor = withAlpha(colors.foreground, 0.065);
   const normalFill = withAlpha(colors.foreground, 0.085);
   const fillColor = fractionToneColor(fraction, colors, normalFill);
   const textColor = fractionToneColor(fraction, colors, colors.foreground);
 
   return (
-    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+    <>
       <View
         style={{
-          flex: 1,
-          minWidth: 18,
-          height: 6,
-          borderRadius: 999,
-          backgroundColor: trackColor,
-          overflow: "hidden",
+          flexGrow: 1,
+          flexShrink: 1,
+          flexBasis: 0,
+          minWidth: 16,
+          marginLeft: isFirst ? 6 : 8,
+          marginRight: 4,
         }}
       >
         <View
           style={{
-            width: `${widthPct}%`,
-            height: "100%",
-            borderRadius: 999,
-            backgroundColor: fillColor,
-          }}
-        />
-      </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-        <Text
-          numberOfLines={1}
-          style={{
-            fontSize: 12,
-            fontVariant: ["tabular-nums"],
-            color: textColor,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: trackColor,
+            overflow: "hidden",
           }}
         >
-          {formatPercent(fraction)}
-        </Text>
-        <Text
-          numberOfLines={1}
-          style={{
-            fontSize: 12,
-            color: colors.foregroundMuted,
-          }}
-        >
-          {unit}
-        </Text>
+          <View
+            style={{
+              width: `${widthPct}%`,
+              height: "100%",
+              borderRadius: 999,
+              backgroundColor: fillColor,
+            }}
+          />
+        </View>
       </View>
-    </View>
+      <Text
+        numberOfLines={1}
+        style={{
+          flexShrink: 0,
+          fontSize: 12,
+          fontVariant: ["tabular-nums"],
+          color: textColor,
+        }}
+      >
+        {formatPercent(fraction)}
+        <Text style={{ color: colors.foregroundMuted }}>{` ${unit}`}</Text>
+      </Text>
+    </>
   );
 }
 
@@ -714,7 +716,7 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
           minHeight: 28,
           flexDirection: "row",
           alignItems: "center",
-          gap: 10,
+          overflow: "hidden",
           paddingVertical: 4,
           paddingHorizontal: 8,
           borderRadius: 8,
@@ -724,14 +726,22 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
               : "transparent",
         })}
       >
-        {isUnhealthy ? (
-          <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
-        ) : (
-          <Icon icon={BRAND_ICON} size={14} color={colors.foregroundMuted} />
-        )}
-        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 12 }}>
-          <InlineBarSegment colors={colors} bucket={fiveHour} unit="5h" />
-          <InlineBarSegment colors={colors} bucket={weekly} unit="wk" />
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            overflow: "hidden",
+          }}
+        >
+          {isUnhealthy ? (
+            <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
+          ) : (
+            <Icon icon={BRAND_ICON} size={14} color={colors.foregroundMuted} />
+          )}
+          <InlineWindowItems colors={colors} bucket={fiveHour} unit="5h" isFirst />
+          <InlineWindowItems colors={colors} bucket={weekly} unit="wk" isFirst={false} />
         </View>
       </Pressable>
 
