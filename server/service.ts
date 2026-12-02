@@ -19,7 +19,9 @@ export class SwitcherService {
   private readonly signIn: SignInManager;
   private usageCache: { snapshot: UsageSnapshot; cachedAtMs: number; activeAccountId: string | null } | null = null;
   private cacheLoadedFromDisk = false;
-  private inFlightUsage: Promise<UsageSnapshot> | null = null;
+  private inFlightUsage: { epoch: number; promise: Promise<UsageSnapshot> } | null = null;
+  /** 每次切换/保存活跃账号递增，防止旧的飞行中查询结果回写污染新账号缓存 */
+  private accountEpoch = 0;
 
   constructor(store = new AccountStore(), tempLoginDir = path.join(defaultDataDir(), ".login-tmp")) {
     this.store = store;
@@ -54,13 +56,20 @@ export class SwitcherService {
     ) {
       return this.usageCache.snapshot;
     }
-    if (this.inFlightUsage) {
-      return this.inFlightUsage;
+
+    const requestEpoch = this.accountEpoch;
+    if (!forceRefresh && this.inFlightUsage && this.inFlightUsage.epoch === requestEpoch) {
+      return this.inFlightUsage.promise;
     }
 
-    this.inFlightUsage = (async () => {
+    const promise: Promise<UsageSnapshot> = (async (): Promise<UsageSnapshot> => {
       const agyBinary = await resolveAgyBinary();
       const snapshot = await queryLocalAgyUsage(agyBinary);
+
+      // 若查询期间用户已切换账号，丢弃过期结果，绝不写入缓存
+      if (this.accountEpoch !== requestEpoch) {
+        return snapshot;
+      }
 
       // 若 agy 偶发返回缺少 Gemini 组的残缺结果，不覆盖已有完整缓存，也不写入 5 分钟缓存
       if (snapshot.status === "signed-in" && !hasGeminiQuota(snapshot)) {
@@ -71,57 +80,64 @@ export class SwitcherService {
           status: "error",
           groups: [],
           checkedAt: snapshot.checkedAt,
-          error: "本次 agy 未返回 Gemini 配额分组，请点击刷新重试。",
+          error: "本次未获取到 Gemini 额度分组，请点击右上角刷新重试。",
         };
       }
 
-      const cachedAtMs = Date.now();
-      this.usageCache = {
-        snapshot,
-        cachedAtMs,
-        activeAccountId: config.activeAccountId,
-      };
+      // 仅对正常登录结果写入 5 分钟缓存；未登录/报错不长缓存，便于用户登录或修好环境后立即恢复
       if (hasGeminiQuota(snapshot)) {
+        const cachedAtMs = Date.now();
+        this.usageCache = {
+          snapshot,
+          cachedAtMs,
+          activeAccountId: config.activeAccountId,
+        };
         await this.store.writeUsageCache(this.usageCache).catch(() => undefined);
+      } else if (snapshot.status === "signed-out") {
+        this.usageCache = null;
+        await this.store.clearUsageCache();
       }
       return snapshot;
     })();
 
+    this.inFlightUsage = { epoch: requestEpoch, promise };
     try {
-      return await this.inFlightUsage;
+      return await promise;
     } finally {
-      this.inFlightUsage = null;
+      if (this.inFlightUsage?.promise === promise) {
+        this.inFlightUsage = null;
+      }
     }
   }
 
   async getState(options?: { refreshUsage?: boolean }): Promise<SwitcherState> {
-    const [config, detectedEmail, usage] = await Promise.all([
-      this.store.readConfig(),
-      detectRecentAgyEmail(),
-      this.getUsage(options?.refreshUsage === true),
-    ]);
+    // 必须先完成额度查询，确保 agy 最新日志已落盘后再读邮箱，杜绝旧日志反向覆盖活跃账号
+    const usage = await this.getUsage(options?.refreshUsage === true);
+    const config = await this.store.readConfig();
 
     const configuredActive = config.activeAccountId
       ? config.accounts.find((item) => item.id === config.activeAccountId) ?? null
       : null;
 
-    // 若从本地日志探测到当前登录邮箱，且与已保存列表不一致，优先按真实邮箱对齐活跃状态
-    const activeAccount = (() => {
-      if (detectedEmail) {
-        const matchedByEmail = config.accounts.find(
+    // 仅在明确已登录且尚未绑定已保存账号时，才借助最新日志识别当前邮箱
+    const detectedEmail = usage.status === "signed-in" ? await detectRecentAgyEmail() : null;
+
+    let activeAccount = configuredActive;
+    if (!activeAccount && detectedEmail) {
+      activeAccount =
+        config.accounts.find(
           (item) => item.email?.toLowerCase() === detectedEmail.toLowerCase(),
-        );
-        if (matchedByEmail) return matchedByEmail;
-        if (configuredActive?.email && configuredActive.email.toLowerCase() !== detectedEmail.toLowerCase()) {
-          return null;
-        }
-      }
-      return configuredActive;
-    })();
+        ) ?? null;
+    }
+
+    const currentEmail =
+      usage.status === "signed-out"
+        ? null
+        : (activeAccount?.email ?? detectedEmail ?? null);
 
     return {
       activeAccountId: activeAccount?.id ?? null,
-      currentEmail: detectedEmail ?? activeAccount?.email ?? null,
+      currentEmail,
       accounts: config.accounts,
       usage,
       storageKind: currentStorageKind(),
@@ -134,13 +150,24 @@ export class SwitcherService {
       detectRecentAgyEmail(),
     ]);
     const email = extractEmailFromCredential(credential) ?? detectedEmail;
-    await this.store.saveAccountSnapshot({
+    const { config, saved } = await this.store.saveAccountSnapshot({
       alias,
       email,
       credential,
       markActive: true,
     });
-    return this.getState({ refreshUsage: false });
+    // 若已有当前账号的有效内存缓存，迁移到新保存的 accountId，避免重复查一次 agy
+    if (this.usageCache && hasGeminiQuota(this.usageCache.snapshot)) {
+      this.usageCache = { ...this.usageCache, activeAccountId: saved.id };
+      await this.store.writeUsageCache(this.usageCache).catch(() => undefined);
+    }
+    return {
+      activeAccountId: saved.id,
+      currentEmail: saved.email,
+      accounts: config.accounts,
+      usage: this.usageCache?.snapshot ?? (await this.getUsage(false)),
+      storageKind: currentStorageKind(),
+    };
   }
 
   /** 启动基于官方 `agy acp --login` 的独立新账号添加流程（不影响当前系统活跃账号） */
@@ -149,7 +176,7 @@ export class SwitcherService {
     return this.signIn.start(agyBinary);
   }
 
-  /** 提交授权码并保存新账号快照（仅保存不自动切换） */
+  /** 提交授权码并保存新账号快照（仅保存不自动切换，直接复用已有余额状态秒返） */
   async completeAddAccount(params: {
     loginId: string;
     code: string;
@@ -159,14 +186,27 @@ export class SwitcherService {
     const fallbackAlias = email ? email.split("@")[0]! : `account-${Date.now().toString(36)}`;
     const resolvedAlias = params.alias?.trim() || fallbackAlias;
 
-    const { saved } = await this.store.saveAccountSnapshot({
+    const { config, saved } = await this.store.saveAccountSnapshot({
       alias: resolvedAlias,
       email,
       credential,
       markActive: false,
     });
-    const state = await this.getState({ refreshUsage: false });
-    return { added: saved, state };
+
+    const activeAccount = config.activeAccountId
+      ? config.accounts.find((item) => item.id === config.activeAccountId) ?? null
+      : null;
+
+    return {
+      added: saved,
+      state: {
+        activeAccountId: activeAccount?.id ?? null,
+        currentEmail: activeAccount?.email ?? null,
+        accounts: config.accounts,
+        usage: this.usageCache?.snapshot ?? null,
+        storageKind: currentStorageKind(),
+      },
+    };
   }
 
   async cancelAddAccount(loginId: string): Promise<{ ok: true }> {
@@ -178,6 +218,10 @@ export class SwitcherService {
     await this.signIn.dispose();
   }
 
+  /**
+   * 仅负责凭据写入与活跃状态切换（~50ms 秒级返回），额度刷新交由前端异步触发，
+   * 避免前端账户列表选中态被 5–12s 的 agy usage 阻塞。
+   */
   async switchAccount(accountId: string): Promise<SwitcherState> {
     const runningPids = await findRunningAgyPids();
     if (runningPids.length > 0) {
@@ -192,17 +236,36 @@ export class SwitcherService {
     ]);
 
     await writeActiveCredential(credential, agyBinary);
-    await this.store.setActiveAccount(accountId);
+    const nextConfig = await this.store.setActiveAccount(accountId);
+    const active = nextConfig.accounts.find((item) => item.id === accountId) ?? null;
 
-    // 切号后立即清空内存与磁盘旧缓存，并主动读取一次新账号余额验证登录态
+    // 递增 epoch 并清空旧缓存，阻止切号前的飞行中查询覆盖新账号状态
+    this.accountEpoch += 1;
+    this.inFlightUsage = null;
     this.usageCache = null;
     await this.store.clearUsageCache();
-    return this.getState({ refreshUsage: true });
+
+    return {
+      activeAccountId: active?.id ?? accountId,
+      currentEmail: active?.email ?? null,
+      accounts: nextConfig.accounts,
+      usage: null,
+      storageKind: currentStorageKind(),
+    };
   }
 
   async deleteAccount(accountId: string): Promise<SwitcherState> {
-    await this.store.deleteAccount(accountId);
-    return this.getState({ refreshUsage: false });
+    const nextConfig = await this.store.deleteAccount(accountId);
+    const activeAccount = nextConfig.activeAccountId
+      ? nextConfig.accounts.find((item) => item.id === nextConfig.activeAccountId) ?? null
+      : null;
+    return {
+      activeAccountId: activeAccount?.id ?? null,
+      currentEmail: activeAccount?.email ?? null,
+      accounts: nextConfig.accounts,
+      usage: this.usageCache?.snapshot ?? null,
+      storageKind: currentStorageKind(),
+    };
   }
 
   /** 供 Paseo 原生 UsageSource 读取当前活跃账号展示标签 */

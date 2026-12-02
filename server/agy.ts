@@ -34,7 +34,13 @@ const agyUsageResponseSchema = z.object({
 });
 
 const SIGN_IN_REQUIRED_PATTERN =
-  /(authentication required|authentication failed|not signed in|please sign in|sign.?in required|login required|paste the authorization code|oauth.*(?:expired|invalid|required))/i;
+  /(authentication required|authentication failed|not signed in|please sign in|sign.?in required|login required|paste the authorization code|you are not logged into|oauth.*(?:expired|invalid|required)|invalid_grant|token.*(?:expired|revoked|invalid))/i;
+
+const TOKEN_EXPIRED_PATTERN = /(expired|invalid_grant|revoked|authentication failed|rejected)/i;
+const UNSUPPORTED_VERSION_PATTERN =
+  /(unknown (?:sub)?command|flag provided but not defined|unrecognized (?:command|option)|usage of agy:)/i;
+const NETWORK_ERROR_PATTERN =
+  /(no such host|dial tcp|connection refused|network is unreachable|context deadline exceeded|i\/o timeout|tls handshake|proxyconnect|unable to connect)/i;
 
 const EMAIL_LOG_PATTERN = /authenticated successfully as (\S+@\S+)/g;
 
@@ -74,6 +80,47 @@ function sanitizeErrorText(text: string): string {
     .slice(0, 220);
 }
 
+/** 将 agy 原始输出归纳为清晰、可行动的中文提示，不把杂乱堆栈直接抛给用户 */
+function classifyAgyFailure(combined: string, code: number | null, timedOut: boolean): {
+  status: "signed-out" | "error";
+  message: string;
+} {
+  if (SIGN_IN_REQUIRED_PATTERN.test(combined)) {
+    const expired = TOKEN_EXPIRED_PATTERN.test(combined);
+    return {
+      status: "signed-out",
+      message: expired
+        ? "当前登录已过期或失效，请重新登录或切换其他账户。"
+        : "当前未登录 Antigravity，请点击「+ 添加账户」或在终端运行 agy 登录。",
+    };
+  }
+  if (UNSUPPORTED_VERSION_PATTERN.test(combined)) {
+    return {
+      status: "error",
+      message: "当前 agy CLI 版本过低，不支持 usage 命令，请运行 agy update 升级。",
+    };
+  }
+  if (timedOut) {
+    return {
+      status: "error",
+      message: "查询余额超时，请检查网络或代理设置后点击刷新重试。",
+    };
+  }
+  if (NETWORK_ERROR_PATTERN.test(combined)) {
+    return {
+      status: "error",
+      message: "无法连接 Google 服务，请检查本机网络或代理设置后重试。",
+    };
+  }
+  const cleanDetail = sanitizeErrorText(combined);
+  return {
+    status: "error",
+    message: cleanDetail
+      ? `agy 执行异常：${cleanDetail}`
+      : `agy usage 执行失败（退出码 ${String(code)}），请查看插件日志排查。`,
+  };
+}
+
 /** 解析 `agy usage --json` 标准输出为结构化额度快照 */
 export function parseAgyUsageOutput(params: {
   stdout: string;
@@ -84,9 +131,18 @@ export function parseAgyUsageOutput(params: {
   checkedAt?: string;
 }): UsageSnapshot {
   const checkedAt = params.checkedAt ?? new Date().toISOString();
+  const combined = `${params.stdout}\n${params.stderr}`;
 
   if (params.stoppedForSignIn) {
-    return { status: "signed-out", groups: [], checkedAt, error: "当前未登录 agy，请先在终端登录。" };
+    const expired = TOKEN_EXPIRED_PATTERN.test(combined);
+    return {
+      status: "signed-out",
+      groups: [],
+      checkedAt,
+      error: expired
+        ? "当前登录已过期或失效，请重新登录或切换其他账户。"
+        : "当前未登录 Antigravity，请点击「+ 添加账户」或在终端运行 agy 登录。",
+    };
   }
 
   const trimmed = params.stdout.trim();
@@ -117,27 +173,19 @@ export function parseAgyUsageOutput(params: {
         };
       }
       const detail = parsed.error || parsed.response || `agy 返回状态 ${parsed.status}`;
-      if (SIGN_IN_REQUIRED_PATTERN.test(detail)) {
-        return { status: "signed-out", groups: [], checkedAt, error: "当前未登录 agy，请先在终端登录。" };
-      }
-      return { status: "error", groups: [], checkedAt, error: sanitizeErrorText(detail) };
+      const classified = classifyAgyFailure(detail, params.code, false);
+      return { status: classified.status, groups: [], checkedAt, error: classified.message };
     } catch {
-      // JSON 解析失败后按纯文本错误信息兜底识别
+      // JSON 解析失败后按纯文本错误信息分类识别
     }
   }
 
-  const combined = `${params.stdout}\n${params.stderr}`;
-  if (SIGN_IN_REQUIRED_PATTERN.test(combined)) {
-    return { status: "signed-out", groups: [], checkedAt, error: "当前未登录 agy，请先在终端登录。" };
-  }
-  if (params.timedOut) {
-    return { status: "error", groups: [], checkedAt, error: "查询余额超时，请稍后重试。" };
-  }
+  const classified = classifyAgyFailure(combined, params.code, params.timedOut);
   return {
-    status: "error",
+    status: classified.status,
     groups: [],
     checkedAt,
-    error: sanitizeErrorText(combined) || `agy usage 执行失败（退出码 ${String(params.code)}）`,
+    error: classified.message,
   };
 }
 
@@ -206,18 +254,30 @@ function runSingleAgyUsage(agyBinary: string, timeoutMs: number): Promise<UsageS
     child.on("error", (error) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
+      const errno = (error as NodeJS.ErrnoException).code;
+      const message =
+        errno === "ENOENT"
+          ? "未检测到本机 agy CLI，请先安装 Antigravity CLI 后重试。"
+          : errno === "EACCES"
+            ? "本机 agy CLI 缺少可执行权限，请检查文件权限。"
+            : `无法启动 agy CLI：${error.message}`;
       resolve({
         status: "error",
         groups: [],
         checkedAt: new Date().toISOString(),
-        error: `无法执行 agy 命令：${error.message}`,
+        error: message,
       });
     });
 
     child.on("close", (code) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
-      resolve(parseAgyUsageOutput({ stdout, stderr, code, timedOut, stoppedForSignIn }));
+      const parsed = parseAgyUsageOutput({ stdout, stderr, code, timedOut, stoppedForSignIn });
+      if (parsed.status === "error") {
+        // 将脱敏摘要记录到插件后台日志，便于排障
+        console.error(`[paseo-agy-switch] agy usage failed (code=${String(code)}): ${parsed.error}`);
+      }
+      resolve(parsed);
     });
   });
 }

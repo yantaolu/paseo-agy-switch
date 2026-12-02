@@ -190,7 +190,7 @@ export async function writeActiveCredential(snapshot: CredentialSnapshot, agyExe
 
 /**
  * 解析 `ps -axo pid=,comm=,args=` 输出，识别正在运行的 agy 会话/ACP 进程。
- * 排除仅用于只读查询的 `agy usage` / `agy --version` 短进程，避免误拦截。
+ * 排除只读查询（`agy usage` / `--version`）以及隔离登录子进程（`--login`），避免误拦截。
  */
 export function parseRunningAgyPids(psOutput: string): number[] {
   const pids: number[] = [];
@@ -211,6 +211,7 @@ export function parseRunningAgyPids(psOutput: string): number[] {
 
     const restArgs = args.trim().slice(firstArg.length).trim();
     if (/^(usage|--version|-v)\b/.test(restArgs)) continue;
+    if (/(?:^|\s)--login(?:\s|$)/.test(restArgs)) continue;
     pids.push(pid);
   }
   return pids;

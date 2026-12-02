@@ -75,16 +75,46 @@ test("parseAgyUsageOutput parses official agy usage --json output", () => {
   assert.equal(result.groups[1]?.buckets[0]?.resetTime, null);
 });
 
-test("parseAgyUsageOutput detects signed-out state", () => {
-  const result = parseAgyUsageOutput({
+test("parseAgyUsageOutput detects signed-out, expired, outdated CLI, and network errors clearly", () => {
+  const signedOut = parseAgyUsageOutput({
     stdout: "",
     stderr: "Authentication required. Please sign in.",
     code: 1,
     timedOut: false,
     stoppedForSignIn: true,
   });
-  assert.equal(result.status, "signed-out");
-  assert.equal(result.groups.length, 0);
+  assert.equal(signedOut.status, "signed-out");
+  assert.match(signedOut.error ?? "", /未登录/);
+
+  const expired = parseAgyUsageOutput({
+    stdout: "",
+    stderr: "OAuth token expired: invalid_grant",
+    code: 1,
+    timedOut: false,
+    stoppedForSignIn: false,
+  });
+  assert.equal(expired.status, "signed-out");
+  assert.match(expired.error ?? "", /过期|失效/);
+
+  const outdated = parseAgyUsageOutput({
+    stdout: "",
+    stderr: "unknown command \"usage\" for \"agy\"",
+    code: 2,
+    timedOut: false,
+    stoppedForSignIn: false,
+  });
+  assert.equal(outdated.status, "error");
+  assert.match(outdated.error ?? "", /版本过低/);
+
+  const network = parseAgyUsageOutput({
+    stdout: "",
+    stderr: "dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host",
+    code: 1,
+    timedOut: false,
+    stoppedForSignIn: false,
+  });
+  assert.equal(network.status, "error");
+  assert.match(network.error ?? "", /网络|代理/);
 });
 
 test("keychainOutputToHex preserves raw hex and encodes plain UTF-8", () => {
@@ -96,7 +126,7 @@ test("keychainOutputToHex preserves raw hex and encodes plain UTF-8", () => {
   assert.equal(keychainOutputToHex(multilineHex), multilineHex);
 });
 
-test("parseRunningAgyPids detects active sessions and ignores usage probes", () => {
+test("parseRunningAgyPids detects active sessions and ignores usage probes and --login", () => {
   const psOutput = [
     "  100 /usr/bin/zsh -zsh",
     "  201 /Users/test/.local/bin/agy /Users/test/.local/bin/agy acp --disable-telemetry",
@@ -104,6 +134,7 @@ test("parseRunningAgyPids detects active sessions and ignores usage probes", () 
     "  203 agy agy --version",
     "  204 /Users/test/.local/bin/agy agy",
     "  205 /usr/bin/node /path/to/paseo-agy-switch/index.js",
+    "  206 /Users/test/.local/bin/agy /Users/test/.local/bin/agy acp --disable-telemetry --login --log-file /tmp/a.log",
   ].join("\n");
 
   assert.deepEqual(parseRunningAgyPids(psOutput), [201, 204]);

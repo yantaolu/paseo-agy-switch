@@ -122,10 +122,18 @@ function stopChild(child: ChildProcessWithoutNullStreams): void {
  */
 export class SignInManager {
   private readonly sessions = new Map<string, PendingSession>();
+  private readonly startingCancels = new Set<() => void>();
   private readonly tempRootDir: string;
 
   constructor(tempRootDir: string) {
     this.tempRootDir = tempRootDir;
+  }
+
+  private cancelAllStarting(): void {
+    for (const cancel of [...this.startingCancels]) {
+      cancel();
+    }
+    this.startingCancels.clear();
   }
 
   private async cleanupSession(loginId: string): Promise<void> {
@@ -139,7 +147,8 @@ export class SignInManager {
 
   /** 启动一次新的官方 Google OAuth 登录，返回待打开的登录链接 */
   async start(agyBinary: string): Promise<{ loginId: string; url: string; expiresAt: string }> {
-    // 同一时刻仅保留一个未完成的添加会话，避免孤儿进程累积
+    // 同一时刻仅保留一个未完成的添加会话，避免快速开关弹窗产生孤儿进程
+    this.cancelAllStarting();
     for (const existingId of [...this.sessions.keys()]) {
       await this.cleanupSession(existingId);
     }
@@ -180,10 +189,14 @@ export class SignInManager {
     try {
       url = await new Promise<string>((resolve, reject) => {
         let settled = false;
+        const cancelStarting = () => {
+          finish(() => reject(new Error("添加账户流程已取消。")));
+        };
         const finish = (cb: () => void) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          this.startingCancels.delete(cancelStarting);
           child.stdout.off("data", onData);
           child.stderr.off("data", onData);
           child.off("error", onError);
@@ -200,7 +213,12 @@ export class SignInManager {
         };
 
         const onError = (err: Error) => {
-          finish(() => reject(new Error(`启动 agy 登录失败：${err.message}`)));
+          const errno = (err as NodeJS.ErrnoException).code;
+          const msg =
+            errno === "ENOENT"
+              ? "未检测到本机 agy CLI，请先安装 Antigravity CLI。"
+              : `启动 agy 登录失败：${err.message}`;
+          finish(() => reject(new Error(msg)));
         };
 
         const timer = setTimeout(() => {
@@ -209,6 +227,7 @@ export class SignInManager {
           );
         }, URL_WAIT_MS);
 
+        this.startingCancels.add(cancelStarting);
         child.stdout.on("data", onData);
         child.stderr.on("data", onData);
         child.on("error", onError);
@@ -352,6 +371,7 @@ export class SignInManager {
   }
 
   async dispose(): Promise<void> {
+    this.cancelAllStarting();
     for (const loginId of [...this.sessions.keys()]) {
       await this.cleanupSession(loginId);
     }

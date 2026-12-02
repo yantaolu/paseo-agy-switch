@@ -5,7 +5,13 @@ import {
 } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsFetching,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
@@ -19,6 +25,8 @@ import {
 import { AddAccountModal } from "./AddAccountModal";
 
 const STATE_QUERY_KEY = ["paseo-agy-switch", "state"] as const;
+const SWITCH_MUTATION_KEY = ["paseo-agy-switch", "switch"] as const;
+const REFRESH_MUTATION_KEY = ["paseo-agy-switch", "refresh"] as const;
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
 const ANTIGRAVITY_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
@@ -37,6 +45,40 @@ function useSwitcherState() {
     staleTime: FIVE_MINUTES_MS,
     refetchInterval: false,
     refetchOnWindowFocus: false,
+  });
+}
+
+/** 浮层与底栏共用的两阶段切号流程：先秒切选中态，再异步拉取新账号真实余额 */
+function useSwitchAccountFlow(onSwitched?: () => void) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const switchAccount = useRpc(switchAccountRpc);
+  const getState = useRpc(getStateRpc);
+
+  return useMutation({
+    mutationKey: SWITCH_MUTATION_KEY,
+    mutationFn: async (target: { id: string; alias: string }) => {
+      await queryClient.cancelQueries({ queryKey: STATE_QUERY_KEY });
+      return switchAccount({ accountId: target.id });
+    },
+    onSuccess: (switched, target) => {
+      // 第一阶段：瞬间更新列表选中状态与顶部标题，清空旧余额等待异步刷新
+      queryClient.setQueryData(STATE_QUERY_KEY, switched);
+      onSwitched?.();
+      toast.show(`已切换到 ${target.alias}，请新开会话生效`, { variant: "success" });
+
+      // 第二阶段：异步拉取新账号实时额度（失败时保持明确状态，不回滚已生效的切换）
+      void queryClient
+        .fetchQuery({
+          queryKey: STATE_QUERY_KEY,
+          queryFn: () => getState({ refreshUsage: true }),
+          staleTime: 0,
+        })
+        .catch(() => undefined);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "切换账号失败");
+    },
   });
 }
 
@@ -283,16 +325,23 @@ function SwitcherPopover({
 
   const getState = useRpc(getStateRpc);
   const saveAccount = useRpc(saveAccountRpc);
-  const switchAccount = useRpc(switchAccountRpc);
   const deleteAccount = useRpc(deleteAccountRpc);
 
   const { data, isLoading, error } = useSwitcherState();
+  const isFetchingState = useIsFetching({ queryKey: STATE_QUERY_KEY }) > 0;
+  const isSwitchingAnywhere = useIsMutating({ mutationKey: SWITCH_MUTATION_KEY }) > 0;
+  const isRefreshingAnywhere = useIsMutating({ mutationKey: REFRESH_MUTATION_KEY }) > 0;
+
   const [aliasInput, setAliasInput] = useState("");
   const [confirmSwitchId, setConfirmSwitchId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const refreshMutation = useMutation({
-    mutationFn: () => getState({ refreshUsage: true }),
+    mutationKey: REFRESH_MUTATION_KEY,
+    mutationFn: async () => {
+      await queryClient.cancelQueries({ queryKey: STATE_QUERY_KEY });
+      return getState({ refreshUsage: true });
+    },
     onSuccess: (next) => {
       queryClient.setQueryData(STATE_QUERY_KEY, next);
       if (next.usage?.status === "error" && next.usage.error) {
@@ -305,9 +354,15 @@ function SwitcherPopover({
   });
 
   const saveMutation = useMutation({
-    mutationFn: (alias: string) => saveAccount({ alias }),
+    mutationFn: async (alias: string) => {
+      await queryClient.cancelQueries({ queryKey: STATE_QUERY_KEY });
+      return saveAccount({ alias });
+    },
     onSuccess: (next) => {
-      queryClient.setQueryData(STATE_QUERY_KEY, next);
+      queryClient.setQueryData<SwitcherState | undefined>(STATE_QUERY_KEY, (prev) => ({
+        ...next,
+        usage: next.usage ?? prev?.usage ?? null,
+      }));
       setAliasInput("");
       toast.show("已保存当前登录凭证", { variant: "success" });
     },
@@ -316,25 +371,20 @@ function SwitcherPopover({
     },
   });
 
-  const switchMutation = useMutation({
-    mutationFn: (accountId: string) => switchAccount({ accountId }),
-    onSuccess: (next) => {
-      queryClient.setQueryData(STATE_QUERY_KEY, next);
-      setConfirmSwitchId(null);
-      const active = next.accounts.find((item) => item.id === next.activeAccountId);
-      toast.show(`已切换到 ${active?.alias ?? "目标账号"}，请新开会话生效`, {
-        variant: "success",
-      });
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "切换账号失败");
-    },
+  const switchMutation = useSwitchAccountFlow(() => {
+    setConfirmSwitchId(null);
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (accountId: string) => deleteAccount({ accountId }),
+    mutationFn: async (accountId: string) => {
+      await queryClient.cancelQueries({ queryKey: STATE_QUERY_KEY });
+      return deleteAccount({ accountId });
+    },
     onSuccess: (next) => {
-      queryClient.setQueryData(STATE_QUERY_KEY, next);
+      queryClient.setQueryData<SwitcherState | undefined>(STATE_QUERY_KEY, (prev) => ({
+        ...next,
+        usage: next.usage ?? prev?.usage ?? null,
+      }));
       setConfirmDeleteId(null);
       toast.show("已删除账号快照", { variant: "info" });
     },
@@ -344,15 +394,20 @@ function SwitcherPopover({
   });
 
   const busy =
-    refreshMutation.isPending ||
+    isRefreshingAnywhere ||
+    isSwitchingAnywhere ||
     saveMutation.isPending ||
-    switchMutation.isPending ||
     deleteMutation.isPending;
+
+  const isQuotaLoading =
+    (isLoading && !data) ||
+    isRefreshingAnywhere ||
+    (data?.usage === null && isFetchingState);
 
   const { fiveHour, weekly } = pickPrimaryBuckets(data);
   const activeAccount = data?.accounts.find((item) => item.id === data.activeAccountId) ?? null;
   const checkedClock = formatClockTime(data?.usage?.checkedAt);
-  // 仅在当前已登录且该账号尚未保存到列表时，才展示「保存当前」输入行
+  // 严格白名单：仅明确确认当前存在有效登录态且尚未保存到列表时，才展示「保存当前」输入行
   const currentAccountSaved = Boolean(
     activeAccount ||
       (data?.currentEmail &&
@@ -361,7 +416,7 @@ function SwitcherPopover({
         )),
   );
   const showSaveCurrentRow = Boolean(
-    data && data.usage?.status !== "signed-out" && !currentAccountSaved,
+    data && data.usage?.status === "signed-in" && !currentAccountSaved,
   );
 
   const handleSave = () => {
@@ -400,7 +455,7 @@ function SwitcherPopover({
             opacity: busy ? 0.5 : 1,
           })}
         >
-          {refreshMutation.isPending ? (
+          {isQuotaLoading ? (
             <ActivityIndicator size="small" color={colors.foregroundMuted} />
           ) : (
             <Icon name="RefreshCw" size={14} color={colors.foregroundMuted} />
@@ -419,29 +474,42 @@ function SwitcherPopover({
           gap: 10,
         }}
       >
-        {isLoading && !data ? (
+        {isQuotaLoading ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <ActivityIndicator size="small" color={colors.foregroundMuted} />
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>正在通过本地 agy 查询余额...</Text>
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              正在通过本地 agy 查询余额...
+            </Text>
           </View>
         ) : error ? (
-          <Text style={{ fontSize: 12, color: colors.statusDanger }}>
-            {error instanceof Error ? error.message : "加载状态失败"}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+            <Icon name="AlertCircle" size={14} color={colors.statusDanger} />
+            <Text style={{ flex: 1, fontSize: 12, lineHeight: 17, color: colors.statusDanger }}>
+              {error instanceof Error ? error.message : "加载插件状态失败，请点击右上角刷新。"}
+            </Text>
+          </View>
         ) : data?.usage?.status === "signed-in" ? (
           <>
             <DetailMeterRow colors={colors} label="5 小时额度" bucket={fiveHour} />
             <DetailMeterRow colors={colors} label="每周额度" bucket={weekly} />
           </>
+        ) : data?.usage?.status === "signed-out" ? (
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+            <Icon name="LogIn" size={14} color={colors.foregroundMuted} />
+            <Text style={{ flex: 1, fontSize: 12, lineHeight: 17, color: colors.foregroundMuted }}>
+              {data.usage.error ?? "当前未登录 Antigravity，请点击「+ 添加账户」或在终端运行 agy 登录。"}
+            </Text>
+          </View>
+        ) : data?.usage?.status === "error" ? (
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+            <Icon name="AlertCircle" size={14} color={colors.statusWarning} />
+            <Text style={{ flex: 1, fontSize: 12, lineHeight: 17, color: colors.foreground }}>
+              {data.usage.error ?? "读取额度失败，请点击右上角刷新重试。"}
+            </Text>
+          </View>
         ) : (
-          <Text
-            style={{
-              fontSize: 12,
-              color:
-                data?.usage?.status === "signed-out" ? colors.statusWarning : colors.statusDanger,
-            }}
-          >
-            {data?.usage?.error ?? "暂无余额信息，请点击右上角刷新。"}
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+            点击右上角刷新按钮查询当前账户余额。
           </Text>
         )}
       </View>
@@ -574,7 +642,9 @@ function SwitcherPopover({
                         <Pressable
                           accessibilityRole="button"
                           disabled={busy}
-                          onPress={() => switchMutation.mutate(account.id)}
+                          onPress={() =>
+                            switchMutation.mutate({ id: account.id, alias: account.alias })
+                          }
                           style={{
                             paddingHorizontal: 10,
                             paddingVertical: 4,
@@ -641,7 +711,9 @@ function SwitcherPopover({
           </ScrollView>
         ) : (
           <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-            尚未保存任何账户。输入别名保存当前 agy 登录凭证即可。
+            {showSaveCurrentRow
+              ? "尚未保存任何账户，可在下方输入别名保存当前登录，或点右上角添加。"
+              : "尚未保存任何账户，点击右上角「+ 添加账户」即可登录并保存。"}
           </Text>
         )}
       </View>
@@ -702,23 +774,21 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
   const { colors } = theme;
   const toast = useToast();
   const queryClient = useQueryClient();
-  const switchAccount = useRpc(switchAccountRpc);
   const { data } = useSwitcherState();
+  const isFetchingState = useIsFetching({ queryKey: STATE_QUERY_KEY }) > 0;
+  const isSwitchingAnywhere = useIsMutating({ mutationKey: SWITCH_MUTATION_KEY }) > 0;
   const [addModalOpen, setAddModalOpen] = useState(false);
 
-  const quickSwitchMutation = useMutation({
-    mutationFn: (target: { id: string; alias: string }) => switchAccount({ accountId: target.id }),
-    onSuccess: (next, target) => {
-      queryClient.setQueryData(STATE_QUERY_KEY, next);
-      toast.show(`已切换到 ${target.alias}，请新开会话生效`, { variant: "success" });
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "切换账号失败");
-    },
-  });
+  const quickSwitchMutation = useSwitchAccountFlow();
 
   const { fiveHour, weekly } = pickPrimaryBuckets(data);
-  const isUnhealthy = data?.usage?.status === "signed-out" || data?.usage?.status === "error";
+  const activeAccount = data?.accounts.find((item) => item.id === data.activeAccountId) ?? null;
+  const isSignedOut = data?.usage?.status === "signed-out";
+  const isUsageError = data?.usage?.status === "error";
+  const isRefreshingAfterSwitch = Boolean(
+    isSwitchingAnywhere || (data && data.usage === null && isFetchingState),
+  );
+
   const fiveHourExhausted = data?.usage?.status === "signed-in" && isBucketExhausted(fiveHour);
   const weeklyExhausted = data?.usage?.status === "signed-in" && isBucketExhausted(weekly);
   const exhausted = fiveHourExhausted || weeklyExhausted;
@@ -742,9 +812,12 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
     [openAddAccount],
   );
 
+  const loadingTargetAlias =
+    quickSwitchMutation.variables?.alias ?? activeAccount?.alias ?? "下一账户";
+
   return (
     <>
-      {quickSwitchMutation.isPending ? (
+      {isRefreshingAfterSwitch ? (
         <View
           style={{
             width: "100%",
@@ -762,7 +835,9 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
         >
           <ActivityIndicator size="small" color={colors.accent} />
           <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: colors.foreground }}>
-            正在切换到 {quickSwitchMutation.variables?.alias ?? "下一账户"} 并刷新...
+            {isSwitchingAnywhere
+              ? `正在切换到 ${loadingTargetAlias}...`
+              : `正在刷新 ${loadingTargetAlias} 额度...`}
           </Text>
         </View>
       ) : nextAccount ? (
@@ -778,6 +853,7 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${exhaustedReason}，点击切换到 ${nextAccount.alias}`}
+            disabled={isSwitchingAnywhere}
             onPress={() => quickSwitchMutation.mutate({ id: nextAccount.id, alias: nextAccount.alias })}
             style={(state) => ({
               flex: 1,
@@ -824,6 +900,41 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
             <Icon name="MoreHorizontal" size={14} color={colors.foregroundMuted} />
           </Pressable>
         </View>
+      ) : isSignedOut || isUsageError ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            isSignedOut ? "Antigravity 未登录，点击管理账户" : "Antigravity 余额获取异常，点击查看原因"
+          }
+          onPress={() => openPopover(PopoverContent)}
+          style={(state) => ({
+            width: "100%",
+            minHeight: 28,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingVertical: 4,
+            paddingHorizontal: 8,
+            borderRadius: 8,
+            backgroundColor:
+              (state as { hovered?: boolean }).hovered || state.pressed
+                ? colors.surface2
+                : "transparent",
+          })}
+        >
+          {isUsageError ? (
+            <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
+          ) : (
+            <Icon icon={BRAND_ICON} size={14} color={colors.foregroundMuted} />
+          )}
+          <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: colors.foregroundMuted }}>
+            {isSignedOut
+              ? (data?.accounts.length ?? 0) > 0
+                ? "未登录 · 点击切换账户"
+                : "未登录 · 点击添加账户"
+              : "额度获取异常 · 点击查看"}
+          </Text>
+        </Pressable>
       ) : (
         <Pressable
           accessibilityRole="button"
@@ -853,11 +964,7 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
               overflow: "hidden",
             }}
           >
-            {isUnhealthy ? (
-              <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
-            ) : (
-              <Icon icon={BRAND_ICON} size={14} color={colors.foregroundMuted} />
-            )}
+            <Icon icon={BRAND_ICON} size={14} color={colors.foregroundMuted} />
             <InlineWindowItems colors={colors} bucket={fiveHour} unit="5h" isFirst />
             <InlineWindowItems colors={colors} bucket={weekly} unit="wk" isFirst={false} />
           </View>
@@ -869,7 +976,10 @@ export function AntigravityStatusBar({ theme, openPopover }: PluginSidebarItemPr
         colors={colors}
         onClose={() => setAddModalOpen(false)}
         onAdded={(nextState, addedAlias) => {
-          queryClient.setQueryData(STATE_QUERY_KEY, nextState);
+          queryClient.setQueryData<SwitcherState | undefined>(STATE_QUERY_KEY, (prev) => ({
+            ...nextState,
+            usage: nextState.usage ?? prev?.usage ?? null,
+          }));
           setAddModalOpen(false);
           toast.show(`已添加账户 ${addedAlias}`, { variant: "success" });
         }}
